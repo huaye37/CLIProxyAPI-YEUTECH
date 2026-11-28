@@ -373,6 +373,13 @@ func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
 	return m.updateInternal(ctx, nil, auth, updateModeReplace)
 }
 
+// UpdateWithStatus replaces an existing auth entry, notifies hooks, and reports
+// whether the update actually committed rather than being discarded as stale.
+func (m *Manager) UpdateWithStatus(ctx context.Context, auth *Auth) (*Auth, bool, error) {
+	updated, committed, _, err := m.updateInternalWithStatus(ctx, nil, auth, updateModeReplace, false)
+	return updated, committed, err
+}
+
 // Modify loads the latest auth for id while holding the per-auth mutation gate,
 // applies edit to a clone of that auth, and commits the result through the
 // standard persistence and publication path. It returns (nil, false, nil) if

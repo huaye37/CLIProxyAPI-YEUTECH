@@ -268,3 +268,90 @@ func runDelayedLoginAfterDisable(t *testing.T, reload string) {
 		t.Fatalf("reload republished the discarded login snapshot over the disable: status=%s token=%v", got.Status, got.Metadata["access_token"])
 	}
 }
+
+func TestUpdateCoreAuthForModelRegistration_CommittedSourceFileSnapshotDoesNotLoopReread(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if errWrite := os.WriteFile(configPath, []byte("auth-dir: "+dir+"\n"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	cfg := &config.Config{AuthDir: dir}
+	path := filepath.Join(dir, "claude-loop-guard.json")
+	store := sdkauth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	manager := coreauth.NewManager(store, nil, nil)
+	service := &Service{cfg: cfg, coreManager: manager}
+	w, errWatcher := watcher.NewWatcher(configPath, dir, nil)
+	if errWatcher != nil {
+		t.Fatal(errWatcher)
+	}
+	t.Cleanup(func() { _ = w.Stop() })
+	w.SetConfig(cfg)
+	queue := make(chan watcher.AuthUpdate, 32)
+	w.SetAuthUpdateQueue(queue)
+
+	var rereadCalls int
+	service.watcher = &WatcherWrapper{
+		rereadDiscardedFileSnapshot: func(auth *coreauth.Auth) {
+			rereadCalls++
+			if rereadCalls > 4 {
+				t.Fatalf("unexpected reread loop (%d calls) for committed file snapshot", rereadCalls)
+			}
+			w.RereadDiscardedFileSnapshot(auth)
+		},
+	}
+	drain := func() {
+		w.DispatchRuntimeAuthUpdate(watcher.AuthUpdate{Action: watcher.AuthUpdateActionDelete, ID: "drain-marker"})
+		for update := range queue {
+			if update.ID == "drain-marker" {
+				return
+			}
+			service.handleAuthUpdates(coreauth.WithSkipPersist(context.Background()), []watcher.AuthUpdate{update})
+		}
+	}
+	writeSnapshot := func(token string) *coreauth.Auth {
+		data := []byte("{\"type\":\"claude\",\"email\":\"loop@example.com\",\"access_token\":\"" + token + "\"}")
+		if errWrite := os.WriteFile(path, data, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		auths, errSynth := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
+			Config: cfg, AuthDir: dir, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(),
+		}, path, data)
+		if errSynth != nil || len(auths) != 1 {
+			t.Fatalf("synthesize: %v %v", errSynth, auths)
+		}
+		auths[0].SetSourceFileSnapshot(path, data)
+		return auths[0]
+	}
+
+	initial := writeSnapshot("t0")
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(initial.ID) })
+	service.handleAuthUpdates(coreauth.WithSkipPersist(context.Background()), []watcher.AuthUpdate{{
+		Action: watcher.AuthUpdateActionAdd, ID: initial.ID, Auth: initial,
+	}})
+	gen0, _ := manager.GetByID(initial.ID)
+
+	updatedSnap := writeSnapshot("t1")
+	service.handleAuthUpdates(coreauth.WithSkipPersist(context.Background()), []watcher.AuthUpdate{{
+		Action: watcher.AuthUpdateActionModify, ID: updatedSnap.ID, Auth: updatedSnap,
+	}})
+	if rereadCalls != 0 {
+		t.Fatalf("committed file snapshot unexpectedly triggered %d rereads", rereadCalls)
+	}
+	got1, ok := manager.GetByID(initial.ID)
+	if !ok || got1.Metadata["access_token"] != "t1" || got1.Generation <= gen0.Generation {
+		t.Fatalf("expected committed update to t1 with higher generation, got ok=%v token=%v gen=%d (prev=%d)", ok, got1.Metadata["access_token"], got1.Generation, gen0.Generation)
+	}
+
+	// Replaying a stale file snapshot after newer disk content must trigger a single reread and stop.
+	_ = writeSnapshot("t2")
+	w.DispatchPersistedAuthUpdate(watcher.AuthUpdate{Action: watcher.AuthUpdateActionModify, ID: updatedSnap.ID, Auth: updatedSnap})
+	drain()
+	drain()
+	if rereadCalls != 1 {
+		t.Fatalf("expected exactly 1 reread for discarded stale file snapshot, got %d", rereadCalls)
+	}
+	if got2, ok2 := manager.GetByID(initial.ID); !ok2 || got2.Metadata["access_token"] != "t2" {
+		t.Fatalf("expected single reread to converge on t2, got ok=%v token=%v", ok2, got2.Metadata["access_token"])
+	}
+}

@@ -494,7 +494,7 @@ func (s *Service) updateCoreAuthForModelRegistration(ctx context.Context, existi
 			auth.ModelStates = existing.ModelStates
 		}
 	}
-	updated, errUpdate := s.coreManager.Update(ctx, auth)
+	updated, committed, errUpdate := s.coreManager.UpdateWithStatus(ctx, auth)
 	if errUpdate != nil {
 		log.Errorf("failed to update auth %s: %v", auth.ID, errUpdate)
 		current, ok := s.coreManager.GetByID(auth.ID)
@@ -514,7 +514,7 @@ func (s *Service) updateCoreAuthForModelRegistration(ctx context.Context, existi
 		}
 		return nil
 	}
-	if auth.HasFileSnapshot() || updated.Generation == existing.Generation {
+	if !committed || updated.Generation == existing.Generation {
 		log.Debugf("skipping stale auth update for %s: incoming snapshot did not advance generation (gen=%d)", auth.ID, existing.Generation)
 		if auth.HasFileSnapshot() {
 			if w := s.currentWatcher(); w != nil {
