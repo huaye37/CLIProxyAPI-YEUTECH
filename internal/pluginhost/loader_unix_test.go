@@ -129,8 +129,9 @@ func TestUnixPluginReloadAfterShutdownUsesReplacedFile(t *testing.T) {
 
 	secondClient.Shutdown()
 
-	// Reopening after shutdown must map a fresh shadow image rather than
-	// reusing the shut-down resident image and its package globals.
+	// Reopening without a content change must map a fresh image: native Go
+	// images stay mapped after shutdown, and reusing one would also reuse
+	// its shut-down package globals (see TestAcquireShadowPluginLoadDoesNotReuseResidentImage).
 	thirdClient, errOpenThird := dynamicLibraryLoader{}.Open(file, host)
 	if errOpenThird != nil {
 		t.Fatalf("Open() third error = %v", errOpenThird)
@@ -139,8 +140,14 @@ func TestUnixPluginReloadAfterShutdownUsesReplacedFile(t *testing.T) {
 	if !okThird {
 		t.Fatalf("Open() third client type = %T, want *dynamicLibraryClient", thirdClient)
 	}
-	if third.handle == second.handle {
-		t.Fatalf("third handle = %v, want fresh handle distinct from shut-down %v", third.handle, second.handle)
+	if third.handle == nil {
+		t.Fatal("third client handle is nil")
+	}
+	if third.handle == second.handle || third.handle == firstHandle {
+		t.Fatalf("third handle = %v, must not reuse prior handles (first=%v, second=%v)", third.handle, firstHandle, second.handle)
+	}
+	if third.tempPath == second.tempPath {
+		t.Fatalf("third tempPath = %q, want distinct reload shadow copy", third.tempPath)
 	}
 	respThird, errCallThird := thirdClient.Call(context.Background(), "test.marker", nil)
 	if errCallThird != nil {
@@ -149,8 +156,8 @@ func TestUnixPluginReloadAfterShutdownUsesReplacedFile(t *testing.T) {
 	if string(respThird) != "v2" {
 		t.Fatalf("Call() third response = %q, want v2", respThird)
 	}
-	if gotCalls := testShutdownCallCount(t, thirdClient); gotCalls != 0 {
-		t.Fatalf("fresh plugin shutdown calls = %d, want 0 (previous baseline %d)", gotCalls, baselineCalls)
+	if gotCalls := testShutdownCallCount(t, thirdClient); gotCalls != baselineCalls {
+		t.Fatalf("plugin shutdown calls = %d, want fresh image baseline %d", gotCalls, baselineCalls)
 	}
 	thirdClient.Shutdown()
 }
