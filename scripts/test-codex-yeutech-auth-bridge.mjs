@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isCodexStreamingResponse, rateLimitDisplay } from "./codex-yeutech-errors.mjs";
@@ -346,4 +349,76 @@ test("authentication and service failures preserve status and body", async (t) =
       assert.equal(await response.text(), body);
     });
   }
+});
+
+test("subagent requests with distinct thread-id and session-id forward normally and enforce session ownership only during history recovery", async (t) => {
+  const rootSessionId = "01a2244d-e333-7ea1-9643-ee2b2d737749";
+  const subThreadId = "01a2244e-6400-7683-b036-acee054bbe7b";
+  const foreignSessionId = "99999999-2222-3333-4444-555555555555";
+  const sessionsDir = await mkdtemp(join(tmpdir(), "yeutech-subagent-bridge-"));
+  t.after(() => rm(sessionsDir, { recursive: true, force: true }));
+  const dayDir = join(sessionsDir, "2026/11/29");
+  await mkdir(dayDir, { recursive: true });
+  const capsule = { type: "compaction", id: "cmp_sub", encrypted_content: "gAAAA-subagent-capsule" };
+  await writeFile(join(dayDir, `rollout-2026-11-29-${subThreadId}.jsonl`), [
+    { type: "session_meta", payload: { id: subThreadId, session_id: rootSessionId, parent_thread_id: rootSessionId, forked_from_id: rootSessionId } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "src-turn" } },
+    { type: "compacted", payload: { replacement_history: [capsule], guardian_history: [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "Subagent inherited context fact Z." }] },
+    ], latest_token_usage_record: { turn_id: "src-turn" } } },
+    { type: "turn_context", payload: { turn_id: "src-turn", model: "gpt-6.2-astra" } },
+  ].map(r => JSON.stringify(r)).join("\n") + "\n", { mode: 0o600 });
+
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", c => chunks.push(c));
+    req.on("end", () => {
+      seen.push({ threadId: req.headers["thread-id"], sessionId: req.headers["session-id"], body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => upstream.close());
+  const port = await bridgePort();
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./codex-yeutech-auth-bridge.mjs", import.meta.url))], {
+    env: { ...process.env, YEUTECH_CODEX_BRIDGE_PORT: String(port), YEUTECH_UPSTREAM_BASE_URL: `http://127.0.0.1:${upstreamPort}`, YEUTECH_UPSTREAM_BEARER_TOKEN: "fixture", YEUTECH_CODEX_SESSIONS_DIR: sessionsDir },
+    stdio: "ignore",
+  });
+  t.after(() => stopBridge(child));
+  await waitForHealth(port);
+
+  // 1. Ordinary subagent request (no compaction) must forward untouched
+  const ordinary = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "thread-id": subThreadId, "session-id": rootSessionId },
+    body: JSON.stringify({ model: "gpt-6.2-astra", input: [{ role: "user", content: [{ type: "input_text", text: "Check film evidence." }] }] }),
+  });
+  assert.equal(ordinary.status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].threadId, subThreadId);
+  assert.equal(seen[0].sessionId, rootSessionId);
+
+  // 2. Forked subagent switching models with foreign compaction recovers from its own rollout
+  const recovered = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "thread-id": subThreadId, "session-id": rootSessionId },
+    body: JSON.stringify({ model: "gemini-4-neon", input: [capsule, { role: "user", content: [{ type: "input_text", text: "Continue task." }] }] }),
+  });
+  assert.equal(recovered.status, 200);
+  assert.equal(seen.length, 2);
+  assert.match(seen[1].body.input[0].content[0].text, /Subagent inherited context fact Z/);
+
+  // 3. Mismatched unrelated session-id during history recovery still fails closed
+  const spoofed = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "thread-id": subThreadId, "session-id": foreignSessionId },
+    body: JSON.stringify({ model: "gemini-4-neon", input: [capsule, { role: "user", content: [{ type: "input_text", text: "Spoof attempt." }] }] }),
+  });
+  assert.equal(spoofed.status, 400);
+  const errBody = await spoofed.json();
+  assert.equal(errBody.error.code, "foreign_history_thread_conflict");
+  assert.match(errBody.error.message, /所属会话不匹配/);
+  assert.equal(seen.length, 2);
 });

@@ -181,6 +181,10 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 			return resp, err
 		}
 	}
+	var optimizeMultiAgentV2 bool
+	if to == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
+		optimizeMultiAgentV2 = helps.OptimizeCodexMultiAgentV2RequestForAuthDoc(doc, ctx, opts.Headers, e.cfg, auth, isCompat)
+	}
 	if opts.Alt == "responses/compact" {
 		_ = doc.Delete("stream")
 		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "openai compat executor", doc, true, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
@@ -250,6 +254,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
+	body = helps.RestoreCodexMultiAgentV2Response(body, optimizeMultiAgentV2)
 	reporter.ObserveResponseModel(body)
 	// Ensure we at least record the request even if upstream doesn't return usage
 	// Translate response back to source format when needed
@@ -437,6 +442,10 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return nil, err
 		}
 	}
+	var optimizeMultiAgentV2 bool
+	if to == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
+		optimizeMultiAgentV2 = helps.OptimizeCodexMultiAgentV2RequestForAuthDoc(doc, ctx, opts.Headers, e.cfg, auth, isCompat)
+	}
 
 	// Request usage data in the final streaming chunk so that token statistics
 	// are captured even when the upstream is an OpenAI-compatible provider.
@@ -592,6 +601,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				}
 				if !sawFinishReason && openAICompatChunkHasFinishReason(dataPayload) {
 					sawFinishReason = true
+				}
+				if optimizeMultiAgentV2 {
+					dataPayload = helps.RestoreCodexMultiAgentV2Response(dataPayload, optimizeMultiAgentV2)
 				}
 			}
 

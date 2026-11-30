@@ -29,6 +29,10 @@ let activeRequests = 0;
 let preparingImages = 0;
 let preparingResponses = 0;
 let preparingLargeResponses = 0;
+const streamStats = { opened: 0, heartbeats: 0, interrupted: 0, downstreamClosed: 0, finished: 0 };
+function responsesRoute(request) {
+  return request.method === "POST" && request.url.split("?")[0] === "/v1/responses";
+}
 
 function upstreamToken() {
   const envToken = process.env.YEUTECH_UPSTREAM_BEARER_TOKEN?.trim();
@@ -82,6 +86,7 @@ function forwardResponse(request, response, upstreamResponse) {
   const started = Date.now();
   const disconnect = () => {
     if (!response.destroyed) {
+      streamStats.interrupted++;
       process.stderr.write(JSON.stringify({ at: new Date().toISOString(), event: "bridge_upstream_body_interrupted", status: upstreamResponse.statusCode, elapsedMs: Date.now()-started }) + "\n");
       response.destroy();
     }
@@ -90,26 +95,58 @@ function forwardResponse(request, response, upstreamResponse) {
   upstreamResponse.once("close", () => { if (!upstreamResponse.complete) disconnect(); });
   const status = upstreamResponse.statusCode || 502;
   const encoding = upstreamResponse.headers["content-encoding"];
-  if (status === 200 && isResponsesBody(request) &&
+  if (status === 200 && responsesRoute(request) &&
       /^text\/event-stream(?:\s*;|$)/i.test(upstreamResponse.headers["content-type"] || "") &&
       (!encoding || encoding === "identity")) {
     const headers = responseHeaders(upstreamResponse.headers);
     for (const key of ["content-length", "content-md5", "etag", "digest"]) delete headers[key];
     response.writeHead(status, headers);
+    response.flushHeaders();
+    streamStats.opened++;
+    let terminal = "none", seenBytes = 0, eventTail = Buffer.alloc(0);
+    const trace = String(upstreamResponse.headers["x-request-id"] || "");
+    const record = (event) => process.stderr.write(JSON.stringify({ at: new Date().toISOString(), event,
+      elapsedMs: Date.now() - started, idleMs: Date.now() - lastWrite, seenBytes, terminal,
+      upstreamComplete: upstreamResponse.complete, requestId: /^[a-f\d-]{8,36}$/i.test(trace) ? trace : undefined }) + "\n");
     // Codex times out on parsed events, not bytes. Recognize only a complete
     // upstream heartbeat at a frame boundary, never invent model progress.
     const marker = Buffer.from("\n\n: keep-alive\n\n");
-    let tail = Buffer.from("\n\n"), lastData = Date.now();
+    let tail = Buffer.from("\n\n"), lastData = Date.now(), lastWrite = Date.now();
+    const ping = 'event: yeutech.keepalive\ndata: {"type":"yeutech.keepalive"}\n\n';
+    const beat = () => { lastWrite = Date.now(); streamStats.heartbeats++; relay.push(ping); };
     const relay = new Transform({ transform(chunk, _, next) {
+      seenBytes += chunk.length;
+      // Inspect event headers only. Retain at most 31 bytes transiently across chunks.
+      const seam = Buffer.concat([eventTail, chunk.subarray(0, 31)]);
+      for (const kind of ["completed", "failed", "incomplete"]) {
+        const header = "event: response." + kind + "\n";
+        if (chunk.includes(header) || seam.includes(header)) terminal = kind;
+      }
+      eventTail = Buffer.from(chunk.length >= 31 ? chunk.subarray(-31) : seam.subarray(-31));
       const prefix = chunk.subarray(0, marker.length);
       if (chunk.includes("\ndata:") || Buffer.concat([tail, prefix]).includes("\ndata:")) lastData = Date.now();
       const suffix = chunk.length >= marker.length ? chunk.subarray(-marker.length) : Buffer.concat([tail, chunk]).subarray(-marker.length);
       tail = Buffer.from(suffix);
+      lastWrite = Date.now();
       this.push(chunk);
-      if (tail.equals(marker) && Date.now() - lastData <= 600000) this.push('event: yeutech.keepalive\ndata: {"type":"yeutech.keepalive"}\n\n');
+      if (tail.equals(marker) && Date.now() - lastData <= 600000) beat();
       next();
     } });
-    response.once("close", () => relay.destroy());
+    // The gateway may flush headers but have no complete upstream frame to
+    // relay yet. Signal transport liveness only between frames, for at most
+    // ten minutes without a data frame; never extend a dead socket's life.
+    const timer = setInterval(() => {
+      const atBoundary = tail.subarray(-2).equals(Buffer.from("\n\n")) || tail.subarray(-4).equals(Buffer.from("\r\n\r\n"));
+      if (Date.now() - lastWrite >= 15000 && Date.now() - lastData <= 600000 && atBoundary &&
+          !response.destroyed && !response.writableNeedDrain && !upstreamResponse.destroyed && !relay.readableLength) beat();
+    }, 15000);
+    timer.unref();
+    upstreamResponse.once("end", () => clearInterval(timer));
+    response.once("finish", () => { streamStats.finished++; if (terminal !== "completed") record("bridge_stream_end_without_success"); });
+    response.once("close", () => {
+      if (!response.writableFinished) { streamStats.downstreamClosed++; record("bridge_stream_close_before_finish"); }
+      clearInterval(timer); relay.destroy();
+    });
     upstreamResponse.pipe(relay).pipe(response);
     return;
   }
@@ -165,7 +202,7 @@ function forwardResponse(request, response, upstreamResponse) {
 const server = http.createServer(async (request, response) => {
   if (request.method === "GET" && request.url === "/_yeutech/health") {
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ ok: true, version: "20261122-stream-heartbeat-v8", activeRequests, preparingImages, preparingResponses, upstream: upstreamBase.origin, liveUpstream: liveBase.origin }));
+    response.end(JSON.stringify({ ok: true, version: "20261129-subagent-thread-v10", activeRequests, streamStats, preparingImages, preparingResponses, upstream: upstreamBase.origin, liveUpstream: liveBase.origin }));
     return;
   }
 
@@ -201,11 +238,10 @@ const server = http.createServer(async (request, response) => {
     request.once("aborted", cancel);
     try {
       const original = await readResponseBody(request, { signal: cancellation.signal });
-      if (request.headers["thread-id"] && request.headers["session-id"] && request.headers["thread-id"] !== request.headers["session-id"]) {
-        throw Object.assign(new Error("foreign_history_thread_conflict"), { code: "foreign_history_thread_conflict" });
-      }
       responseBody = await normalizeProxyCompaction(original, { encoding: request.headers["content-encoding"] || "identity", signal: cancellation.signal,
-        threadId: request.headers["thread-id"] || request.headers["session-id"], sessionDirectory: process.env.YEUTECH_CODEX_SESSIONS_DIR });
+        threadId: request.headers["thread-id"] || request.headers["session-id"],
+        sessionId: request.headers["session-id"],
+        sessionDirectory: process.env.YEUTECH_CODEX_SESSIONS_DIR });
       if (isImageRequest(request) && original.length <= imageBodyLimit) {
         preparingImages += 1;
         try { responseBody = await normalizeClaudeImages(responseBody, { signal: cancellation.signal }); }
@@ -218,6 +254,8 @@ const server = http.createServer(async (request, response) => {
         response.writeHead(error.statusCode || 400, { "content-type": "application/json" });
         response.end(JSON.stringify({ error: { message: error.code === "image_preprocessing_failed"
           ? "无法处理发往 Claude 的超限图片；原图与历史记录未修改。"
+          : error.code === "foreign_history_thread_conflict"
+          ? "历史恢复时检测到线程与所属会话不匹配，未读取或修改其他会话历史。"
           : error.code === "context_budget_current_input_too_large"
           ? "本轮输入、当前指令或关联工具结果超出本机历史恢复预算估算；未截断输入，完整历史仍保留。这不是上游实际 token 超限回执。"
           : error.code === "context_budget_preserved_history_too_large"
@@ -260,7 +298,7 @@ const server = http.createServer(async (request, response) => {
   let headers;
   try {
     headers = requestHeaders(request.headers, target, live);
-    if (!live && isResponsesBody(request)) headers["accept-encoding"] = "identity";
+    if (!live && responsesRoute(request)) headers["accept-encoding"] = "identity";
     if (searchBody) headers["content-length"] = String(searchBody.length);
     if (responseBody) headers["content-length"] = String(responseBody.length);
     if (bodyChanged) for (const name of ["content-encoding", "content-md5", "digest", "content-digest"]) delete headers[name];

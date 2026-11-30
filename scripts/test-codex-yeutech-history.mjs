@@ -218,3 +218,44 @@ test("budgeting preserves unfinished calls before the latest user and native tur
   const nativeResult = await fitPortableContext({ input: nativeInput }, nativeInput, options);
   assert.deepEqual(nativeResult.slice(-4), nativeInput.slice(-4));
 });
+
+test("subagent rollouts (depth 1 and depth 2) pass session ownership check while unrelated sessions fail closed", async t => {
+  const rootSessionId = "aaaaaaaa-2222-3333-4444-555555555555";
+  const depth1Id = "bbbbbbbb-2222-3333-4444-555555555555";
+  const unrelatedSessionId = "cccccccc-2222-3333-4444-555555555555";
+  const f = await fixture(t, "gpt-6-astra");
+  f.rows[0].payload = { id: threadId, session_id: rootSessionId, parent_thread_id: depth1Id, source: { subagent: { thread_spawn: { parent_thread_id: depth1Id, depth: 2 } } } };
+  await writeFile(f.path, f.rows.map(r => JSON.stringify(r)).join("\n") + "\n", { mode: 0o600 });
+  const body = Buffer.from(JSON.stringify({ model: "gemini-4-argon-high", input: [capsule, kept] }));
+
+  // Matching root sessionId succeeds
+  const ok = JSON.parse(await normalizeProxyCompaction(body, { ...f.options, sessionId: rootSessionId }));
+  assert.match(ok.input[0].content[0].text, /Remember A and next step B/);
+
+  // Unrelated sessionId rejects with foreign_history_thread_conflict
+  await assert.rejects(
+    normalizeProxyCompaction(body, { ...f.options, sessionId: unrelatedSessionId }),
+    { code: "foreign_history_thread_conflict" }
+  );
+});
+
+test("oversized compacted record over 16 MiB still recovers foreign compaction with resume_metadata fallback", async t => {
+  const f = await fixture(t, "gpt-6.2-astra", {
+    replacement_history: [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "p".repeat(17 * 1024 * 1024) }] },
+      capsule,
+    ],
+    resume_metadata: {
+      last_started_turn_id: "missing-turn-context",
+      previous_turn_settings: { model: "gpt-6.2-astra" },
+    },
+    latest_token_usage_record: { turn_id: "missing-turn-context" },
+  });
+  const body = Buffer.from(JSON.stringify({ model: "gemini-4-neon-xhigh", input: [capsule, kept] }));
+  const result = JSON.parse(await normalizeProxyCompaction(body, f.options));
+  assert.match(result.input[0].content[0].text, /Remember A and next step B/);
+  assert.deepEqual(result.input[1], kept);
+  // Same-family target remains byte-identical even with oversized compacted record.
+  const same = Buffer.from(JSON.stringify({ model: "gpt-6.2-astra", input: [capsule, kept] }));
+  assert.equal(await normalizeProxyCompaction(same, f.options), same);
+});

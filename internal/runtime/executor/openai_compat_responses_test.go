@@ -169,3 +169,112 @@ func TestOpenAICompatResponsesWireProtocol(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAICompatResponsesOptimizesAndRestoresCodexMultiAgentV2(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "json", true: "stream"}[stream], func(t *testing.T) {
+			var gotBody []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Fatalf("read request body: %v", errRead)
+				}
+				gotBody = body
+				if got := ojson.GetBytesNoCopy(body, "tools.0.name").String(); got != "collaboration-optimize" {
+					t.Errorf("upstream collaboration namespace = %q, want collaboration-optimize", got)
+				}
+				for _, idx := range []string{"0", "1", "2"} {
+					if ojson.GetBytesNoCopy(body, "tools.0.tools."+idx+".parameters.properties.message.encrypted").Exists() {
+						t.Errorf("tools.0.tools.%s message.encrypted should be stripped", idx)
+					}
+				}
+				callItem := `{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"collaboration-optimize","name":"followup_task","arguments":"{\"target\":\"worker_1\",\"message\":\"hi\"}"}`
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":"+callItem+"}\n\n")
+					_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ma\",\"status\":\"completed\",\"output\":["+callItem+"]}}\n\n")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"resp_ma","object":"response","status":"completed","output":[`+callItem+`]}`)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				SDKConfig: config.SDKConfig{
+					Client: config.ClientConfig{
+						Codex: config.CodexClientConfig{
+							OptimizeMultiAgentV2: true,
+						},
+					},
+				},
+				OpenAICompatibility: []config.OpenAICompatibility{{
+					Name:    "OpenAI API",
+					WireAPI: "responses",
+					BaseURL: srv.URL,
+				}},
+			}
+			e := NewOpenAICompatExecutor("openai-compatible-openai api", cfg)
+			a := &auth.Auth{
+				Provider: "openai-compatible-openai api",
+				Attributes: map[string]string{
+					"api_key":     "test-key",
+					"base_url":    srv.URL,
+					"compat_name": "OpenAI API",
+				},
+			}
+			req := execution.Request{
+				Model: "gpt-6.2-astra",
+				Payload: []byte(`{
+					"model": "gpt-6.2-astra",
+					"tools": [{
+						"type": "namespace",
+						"name": "collaboration",
+						"tools": [
+							{"type": "function", "name": "spawn_agent", "description": "Spawns an agent.", "parameters": {"type": "object", "properties": {"message": {"type": "string", "encrypted": true}}}},
+							{"type": "function", "name": "send_message", "parameters": {"type": "object", "properties": {"message": {"type": "string", "encrypted": true}}}},
+							{"type": "function", "name": "followup_task", "parameters": {"type": "object", "properties": {"message": {"type": "string", "encrypted": true}}}}
+						]
+					}],
+					"input": [{"type": "message", "role": "user", "content": "hi"}]
+				}`),
+			}
+			opts := execution.Options{
+				SourceFormat: translator.FormatOpenAIResponse,
+				Stream:       stream,
+				Headers:      http.Header{"User-Agent": {"Codex Desktop/0.171.0-alpha.13.2"}},
+			}
+			if stream {
+				result, err := e.ExecuteStream(context.Background(), a, req, opts)
+				if err != nil {
+					t.Fatalf("ExecuteStream() error = %v", err)
+				}
+				var output strings.Builder
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk error = %v", chunk.Err)
+					}
+					output.Write(chunk.Payload)
+				}
+				out := output.String()
+				if strings.Contains(out, "collaboration-optimize") {
+					t.Fatalf("restored stream still contains collaboration-optimize: %s", out)
+				}
+				if !strings.Contains(out, `"namespace":"collaboration"`) {
+					t.Fatalf("restored stream missing collaboration namespace: %s", out)
+				}
+			} else {
+				resp, err := e.Execute(context.Background(), a, req, opts)
+				if err != nil {
+					t.Fatalf("Execute() error = %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(resp.Payload, "output.0.namespace").String(); got != "collaboration" {
+					t.Fatalf("restored output.0.namespace = %q, want collaboration (payload=%s)", got, string(resp.Payload))
+				}
+			}
+			if len(gotBody) == 0 {
+				t.Fatal("upstream server did not receive request")
+			}
+		})
+	}
+}

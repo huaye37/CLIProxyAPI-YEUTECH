@@ -121,7 +121,7 @@ async function reviewedRecovery(item, directory) {
 }
 
 export async function normalizeProxyCompaction(body, { encoding = "identity", limit = responseBodyLimit, signal,
-  threadId, sessionDirectory, catalogPath,
+  threadId, sessionId, sessionDirectory, catalogPath,
   recoveryDirectory = process.env.YEUTECH_CODEX_RECOVERY_DIR || join(homedir(), ".codex", "compaction-recoveries") } = {}) {
   signal?.throwIfAborted();
   if (body.length > limit) throw failure("responses_body_too_large", 413);
@@ -154,7 +154,7 @@ export async function normalizeProxyCompaction(body, { encoding = "identity", li
     translatedSummaryCost += contextCost(payload.input[index]);
   }
   const beforeRecovery = payload.input;
-  const recovered = await recoverForeignHistory(payload.input, payload.model, { threadId, sessionDirectory, signal, unseal: summaryOf, contextLimit, historyContext });
+  const recovered = await recoverForeignHistory(payload.input, payload.model, { threadId, sessionId, sessionDirectory, signal, unseal: summaryOf, contextLimit, historyContext });
   expandedHistory ||= beforeRecovery.some((item, index) => item?.type === "compaction" && recovered[index] !== item);
   if (recovered !== payload.input) { payload.input = recovered; changed = true; }
   if (!changed) return body;
@@ -169,7 +169,7 @@ export async function normalizeProxyCompaction(body, { encoding = "identity", li
   // expansion. The client's native context manager owns that existing history;
   // treating opaque bytes as tokens here can reject short turns and detach native
   // signature carriers from their messages. Budget only restored/expanded history.
-  if (expandedHistory) payload.input = await fitPortableContext(payload, originalInput, { contextLimit, historyContext, threadId, sessionDirectory, signal });
+  if (expandedHistory) payload.input = await fitPortableContext(payload, originalInput, { contextLimit, historyContext, threadId, sessionId, sessionDirectory, signal });
   const result = Buffer.from(JSON.stringify(payload));
   if (result.length > limit) throw failure("responses_body_too_large", 413);
   return result;

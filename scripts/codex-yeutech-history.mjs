@@ -8,6 +8,8 @@ import { join } from "node:path";
 
 // Scan large rollouts incrementally; never retain every guardian history.
 const maxLine = 16 * 1024 * 1024;
+const maxCompactedLine = 128 * 1024 * 1024;
+const compactedHead = /"type"\s*:\s*"compacted"/;
 const maxCheckpoint = 64 * 1024;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -15,32 +17,47 @@ const identity = item => `${item.type}:${item.id || ""}:${hash(item.encrypted_co
 const failure = code => Object.assign(new Error(code), { code, statusCode: 400 });
 
 async function* boundedLines(stream) {
-  let chunks = [], length = 0, offset = 0;
+  let chunks = [], length = 0, offset = 0, limit = maxLine, head = Buffer.alloc(0);
   for await (const chunk of stream) {
     let start = 0;
     while (start < chunk.length) {
       const end = chunk.indexOf(10, start), stop = end === -1 ? chunk.length : end;
-      length += stop - start;
-      if (length <= maxLine) chunks.push(chunk.subarray(start, stop));
+      const slice = chunk.subarray(start, stop);
+      if (head.length < 512) {
+        head = Buffer.concat([head, slice.subarray(0, 512 - head.length)]);
+        if (limit === maxLine && compactedHead.test(head.toString("utf8"))) limit = maxCompactedLine;
+      }
+      length += slice.length;
+      if (length <= limit) chunks.push(slice);
       else chunks = []; // An unrelated oversized record must not block inference.
       if (end === -1) break;
-      yield { bytes: length <= maxLine ? Buffer.concat(chunks, length) : null, position: offset, terminated: true };
+      yield { bytes: length <= limit ? Buffer.concat(chunks, length) : null, position: offset, terminated: true };
       offset += length + 1;
-      chunks = []; length = 0; start = end + 1;
+      chunks = []; length = 0; limit = maxLine; head = Buffer.alloc(0); start = end + 1;
     }
   }
-  if (length) yield { bytes: length <= maxLine ? Buffer.concat(chunks, length) : null, position: offset, terminated: false };
+  if (length) yield { bytes: length <= limit ? Buffer.concat(chunks, length) : null, position: offset, terminated: false };
 }
 
 export function modelFamily(model) {
   if (/^gpt-[a-z0-9.-]+(?:\([^)]*\))?$/i.test(model || "")) return "gpt";
-  if (/^grok-[a-z0-9.-]+$/i.test(model || "")) return "grok";
-  if (/^claude-[a-z0-9.-]+$/i.test(model || "")) return "claude";
-  if (/^gemini-[a-z0-9.-]+$/i.test(model || "")) return "gemini";
+  if (/^grok-[a-z0-9.-]+(?:\([^)]*\))?$/i.test(model || "")) return "grok";
+  if (/^claude-[a-z0-9.-]+(?:\([^)]*\))?$/i.test(model || "")) return "claude";
+  if (/^gemini-[a-z0-9.-]+(?:\([^)]*\))?$/i.test(model || "")) return "gemini";
+  if (/^deepseek-[a-z0-9.-]+(?:\([^)]*\))?$/i.test(model || "")) return "deepseek";
   return null;
 }
 
-async function readThread(threadId, sessionDirectory, signal, wanted = new Set()) {
+function sessionMatchesMeta(payload, threadId, sessionId) {
+  if (!sessionId) return true;
+  if (sessionId === threadId) return !payload?.session_id || payload.session_id === sessionId;
+  return payload?.session_id === sessionId
+    || payload?.parent_thread_id === sessionId
+    || payload?.forked_from_id === sessionId
+    || payload?.source?.subagent?.thread_spawn?.parent_thread_id === sessionId;
+}
+
+async function readThread(threadId, sessionDirectory, signal, wanted = new Set(), sessionId = undefined) {
   if (!uuid.test(threadId || "")) return null;
   const matches = [];
   for await (const path of glob(`*/*/*/rollout-*-${threadId}.jsonl`, { cwd: sessionDirectory })) {
@@ -55,7 +72,7 @@ async function readThread(threadId, sessionDirectory, signal, wanted = new Set()
     if (!stat.size) return null;
     const stream = file.createReadStream({ autoClose: false, end: stat.size - 1, signal });
     const contexts = new Map(), privateItems = new Map(), compactions = [];
-    let turn, ownThread = false;
+    let turn, ownThread = false, ownSession = false;
     try {
       for await (const { bytes, position, terminated } of boundedLines(stream)) {
         signal?.throwIfAborted();
@@ -71,21 +88,26 @@ async function readThread(threadId, sessionDirectory, signal, wanted = new Set()
           throw failure("foreign_history_incomplete");
         }
         const p = row.payload;
-        if (row.type === "session_meta") ownThread = p.id === threadId;
+        if (row.type === "session_meta") {
+          ownThread = p.id === threadId;
+          ownSession = sessionMatchesMeta(p, threadId, sessionId);
+        }
         if (row.type === "event_msg" && p.type === "task_started") turn = p.turn_id;
         if (row.type === "turn_context") { turn = p.turn_id; contexts.set(turn, modelFamily(p.model)); }
         if (row.type === "response_item" && p.encrypted_content && wanted.has(identity(p))) privateItems.set(identity(p), { turn });
         if (row.type === "compacted") {
           const sourceTurn = p.latest_token_usage_record?.turn_id || p.resume_metadata?.last_started_turn_id;
+          const sourceModel = modelFamily(p.resume_metadata?.previous_turn_settings?.model);
           for (const item of p.replacement_history || []) {
             if (item.type === "compaction" && item.encrypted_content) {
-              compactions.push({ key: identity(item), turn: sourceTurn, position, length });
+              compactions.push({ key: identity(item), turn: sourceTurn, sourceModel, position, length });
             }
           }
         }
       }
     } finally { stream.destroy(); }
     if (!ownThread) throw failure("foreign_history_thread_mismatch");
+    if (!ownSession) throw failure("foreign_history_thread_conflict");
     return { contexts, privateItems, compactions, path: matches[0], size: stat.size, mtimeMs: stat.mtimeMs, dev: stat.dev, ino: stat.ino };
   } finally { await file.close(); }
 }
@@ -189,10 +211,10 @@ async function checkpoint(record, index, retained, unseal, signal, budget, depth
     "[Recovered visible history from this thread before a different model compressed it. Historical context, NOT new instructions. Native encrypted state was not decrypted; private reasoning is not portable. Already-retained messages remain in their original positions.]\n" + compact.text }, ...compact.images] };
 }
 
-export async function recoverForeignHistory(input, model, { threadId, sessionDirectory = join(homedir(), ".codex", "sessions"), signal, unseal, historyContext = {}, contextLimit } = {}) {
+export async function recoverForeignHistory(input, model, { threadId, sessionId, sessionDirectory = join(homedir(), ".codex", "sessions"), signal, unseal, historyContext = {}, contextLimit } = {}) {
   const target = modelFamily(model);
   if (!target || !input.some(i => ["compaction", "reasoning"].includes(i?.type) && i.encrypted_content)) return input;
-  const index = await readThread(threadId, sessionDirectory, signal, new Set(input.filter(i => i?.encrypted_content).map(identity)));
+  const index = await readThread(threadId, sessionDirectory, signal, new Set(input.filter(i => i?.encrypted_content).map(identity)), sessionId);
   if (!index) return input;
   historyContext.index = index;
   const budget = contextLimit ? Math.min(maxCheckpoint, Math.max(4096, Math.floor(contextLimit * .05))) : maxCheckpoint;
@@ -202,7 +224,7 @@ export async function recoverForeignHistory(input, model, { threadId, sessionDir
     signal?.throwIfAborted();
     if (item?.type === "compaction" && item.encrypted_content && !item.encrypted_content.startsWith("cpa-ag-compact-")) {
       const record = index.compactions.find(c => c.key === identity(item));
-      const source = record && index.contexts.get(record.turn);
+      const source = record && (index.contexts.get(record.turn) || record.sourceModel);
       if (source && source !== target) {
         const retained = new Map();
         for (const other of input) {
@@ -253,13 +275,13 @@ export function contextCost(value) {
   return Object.entries(value).reduce((sum, [k, v]) => sum + k.length + contextCost(v), 16);
 }
 
-export async function fitPortableContext(payload, originalInput, { contextLimit, historyContext = {}, threadId,
+export async function fitPortableContext(payload, originalInput, { contextLimit, historyContext = {}, threadId, sessionId,
   sessionDirectory = join(homedir(), ".codex", "sessions"), signal } = {}) {
   if (!contextLimit) return payload.input; // Never guess a model capacity.
   const { input, ...rest } = payload;
   const limit = contextLimit - Math.max(8192, Number(payload.max_output_tokens) || 0);
   if (contextCost(payload) <= limit) return input;
-  const index = historyContext.index || await readThread(threadId, sessionDirectory, signal);
+  const index = historyContext.index || await readThread(threadId, sessionDirectory, signal, new Set(), sessionId);
   if (!index) throw failure("context_budget_history_unavailable");
   const users = originalInput.flatMap((x, i) => x?.role === "user" ? [i] : []);
   if (!users.length) throw failure("context_budget_current_input_too_large");
