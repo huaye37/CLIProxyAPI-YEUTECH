@@ -21,6 +21,7 @@ func AntigravityProtectionContext(ctx context.Context, req cliproxyexecutor.Requ
 	if len(payload) == 0 {
 		payload = req.Payload
 	}
+	ctx = requestguard.WithQuotaGroup(ctx, requestguard.QuotaGroupForModel(req.Model))
 	return requestguard.WithFingerprint(ctx, req.Model, opts.Alt, payload)
 }
 

@@ -106,6 +106,9 @@ func nextTransientErrorRetryAfter(now time.Time) time.Time {
 	return recoverableFailureRetryAfterWithHint(now, nil, false)
 }
 
+// modelSupportMaxCooldown caps cooldowns caused by model-support rejections.
+const modelSupportMaxCooldown = 30 * time.Minute
+
 func recoverableFailureRetryAfter(now time.Time, disableCooling bool) time.Time {
 	return recoverableFailureRetryAfterWithHint(now, nil, disableCooling)
 }
@@ -1927,14 +1930,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 
 					statusCode := statusCodeFromResult(result.Error)
 					if isModelSupportResultError(result.Error) {
-						if disableCooling {
-							state.NextRetryAfter = time.Time{}
-						} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
-							state.NextRetryAfter = now.Add(*result.RetryAfter)
-						} else {
-							next := now.Add(12 * time.Hour)
-							state.NextRetryAfter = next
+						// Model-support rejections are frequently transient on
+						// single-credential pools; a long cooldown hides the model
+						// for hours. Use the short transient cooldown instead.
+						state.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, result.RetryAfter, disableCooling)
+						if limit := now.Add(modelSupportMaxCooldown); state.NextRetryAfter.After(limit) {
+							state.NextRetryAfter = limit
 						}
+						state.Unavailable = !state.NextRetryAfter.IsZero()
 						ownModelNonQuotaDeadline = state.NextRetryAfter
 					} else if isCloudflareChallengeResultError(result.Error) {
 						next, backoffLevel := nextCloudflareCooldown(state.Quota.BackoffLevel, disableCooling, now)

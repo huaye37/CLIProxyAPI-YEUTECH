@@ -11,6 +11,11 @@ provider_path="$(mktemp "${TMPDIR:-/tmp}/yeutech-provider-models.XXXXXX")"
 trap 'rm -f "$temp_path" "$bundled_path" "$routes_temp_path" "$provider_path"' EXIT
 
 mkdir -p "$catalog_dir"
+local_cache_path="/Users/fangjialiang/.codex/models_cache.json"
+if ! /usr/bin/jq -e . "$local_cache_path" >/dev/null 2>&1; then
+  local_cache_path="$(mktemp "${TMPDIR:-/tmp}/yeutech-local-cache.XXXXXX")"
+  printf '[]' > "$local_cache_path"
+fi
 /Users/fangjialiang/.local/bin/codex debug models --bundled > "$bundled_path"
 # The Codex-compatible directory exposes the provider's maximum window even
 # when the shared capability catalog still runs an older conservative cap.
@@ -45,7 +50,7 @@ fi
   printf '"\n'
   printf 'url = "https://llm-api.yeutech.cn/v1/model-capabilities"\n'
   printf 'silent\nshow-error\nfail\n'
-} | /usr/bin/curl --config - | /usr/bin/jq --slurpfile bundled "$bundled_path" --slurpfile provider "$provider_path" --argjson policy "$policy_json" '
+} | /usr/bin/curl --config - | /usr/bin/jq --slurpfile bundled "$bundled_path" --slurpfile provider "$provider_path" --slurpfile local_cache "$local_cache_path" --argjson policy "$policy_json" '
   def effort_description:
     if . == "minimal" then "Fastest response with minimal reasoning"
     elif . == "low" then "Fast responses with lighter reasoning"
@@ -69,15 +74,20 @@ fi
     elif (.id | test("^(gemini-|gemini-web-)")) then "Google"
     elif (.id | startswith("deepseek-")) then "DeepSeek"
     else (.owned_by // "Other") end;
+  def display_suffix:
+    ((.display_name // "") | split(" · ")) as $parts
+    | if ($parts | length) > 1 then $parts[-1] else null end;
   def channel:
     if (.owned_by == "chatgpt-web" or .owned_by == "gemini-web" or .delivery == "web") then "WEB"
     elif .type == "openai" then "Codex"
     elif .type == "antigravity" then "Antigravity"
+    elif (display_suffix != null) then display_suffix
+    elif .type == "claude" then "Anthropic"
     elif .type == "openai-compatibility" then "API"
     else (.owned_by // .type // "API") end;
   def readable_name:
-    (.display_name // .id)
-    | sub(" · WEB$"; "")
+    ((.display_name // .id) | split(" · ")) as $parts
+    | (if ($parts | length) > 1 then ($parts[:-1] | join(" · ")) else (.display_name // .id) end)
     | if startswith("claude-") then
         sub("-[0-9]{8}$"; "")
         | sub("^claude-"; "Claude ")
@@ -89,8 +99,10 @@ fi
   [
     .data[]
     | select(
-        .available == true
-        and .selectable == true
+        # Keep temporarily blocked models listed; dropping them made Codex
+        # fall back to its bundled 272K default context while cooling down.
+        ((.available == true and .selectable == true)
+          or ((.unavailable_reason // "") | IN("cooldown", "model_not_found")))
         and .capability_status == "ready"
         and (.supported_input_modalities | index("text"))
         and (.supported_output_modalities | index("text"))
@@ -107,7 +119,7 @@ fi
   ]
   | sort_by(
       (vendor | if . == "OpenAI" then 0 elif . == "Anthropic" then 1 elif . == "Google" then 2 elif . == "DeepSeek" then 3 else 4 end),
-      (channel | if . == "Codex" then 0 elif . == "WEB" then 1 elif . == "API" then 2 else 3 end),
+      (channel | if . == "Codex" then 0 elif . == "WEB" then 1 elif . == "Kitool" then 2 elif . == "API" then 3 elif . == "Antigravity" then 4 else 5 end),
       .id
     )
   | to_entries
@@ -229,6 +241,23 @@ fi
           else . end
       )
     }
+  # Hidden fallbacks for native models absent from the gateway list, so a
+  # configured model never falls back to the bundled default context window.
+  | ([.models[].slug]) as $have
+  | .models += (
+      [ $bundled[0].models[]?, (($local_cache[0] | if type == "object" then .models else . end) // [])[]? ]
+      | map(select(type == "object" and (.slug | type) == "string"))
+      | map(select(.slug as $slug | $have | index($slug) | not))
+      | unique_by(.slug)
+      | map(
+          ((.max_context_window // .context_window) // 0) as $max
+          | select($max > 0)
+          | .visibility = "hide"
+          | .context_window = $max
+          | .max_context_window = $max
+          | .auto_compact_token_limit = (($max * 0.8) | floor)
+        )
+    )
 ' > "$temp_path"
 
 /usr/bin/jq -e '.models | length > 0' "$temp_path" >/dev/null

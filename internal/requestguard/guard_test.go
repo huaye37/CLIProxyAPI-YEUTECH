@@ -328,3 +328,46 @@ func TestGuardChild(t *testing.T) {
 	os.Stdout.WriteString("acquired\n")
 	bufio.NewReader(os.Stdin).ReadString('\n')
 }
+
+func TestQuotaGroupCooldownDoesNotBlockOtherGroups(t *testing.T) {
+	g, now := fixture(t)
+	x, err := g.BeginGroup(context.Background(), "email", "3p", "claude-request", "generate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = x.Result(429, http.Header{"Retry-After": []string{"207000"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	x.Close()
+	*now = now.Add(3 * time.Second)
+	_, err = g.BeginGroup(context.Background(), "email", "3p", "claude-other", "generate")
+	denied(t, err, "quota group cooling down")
+	gemini, err := g.BeginGroup(context.Background(), "email", "gemini", "gemini-request", "generate")
+	if err != nil {
+		t.Fatalf("gemini blocked by claude quota: %v", err)
+	}
+	gemini.Close()
+}
+
+func TestRegionRefusalInGroupStillStopsAccount(t *testing.T) {
+	g, now := fixture(t)
+	x, err := g.BeginGroup(context.Background(), "email", "gemini", "one", "generate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = x.Result(400, nil, []byte(`{"error":{"message":"User location is not supported for the API use."}}`)); err != nil {
+		t.Fatal(err)
+	}
+	x.Close()
+	*now = now.Add(time.Minute)
+	_, err = g.BeginGroup(context.Background(), "email", "3p", "two", "generate")
+	denied(t, err, "account cooling down")
+}
+
+func TestQuotaGroupForModel(t *testing.T) {
+	for model, want := range map[string]string{"claude-opus-5-5-medium": "3p", "gpt-oss-120b-medium": "3p", "gemini-4-carbon-medium": "gemini", "tab_flash_lite_preview": ""} {
+		if got := QuotaGroupForModel(model); got != want {
+			t.Fatalf("QuotaGroupForModel(%q) = %q, want %q", model, got, want)
+		}
+	}
+}

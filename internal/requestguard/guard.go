@@ -28,6 +28,35 @@ const MaxConcurrentPerAccount = 2
 const MaxConcurrentTotal = 3
 
 type fingerprintKey struct{}
+type quotaGroupKey struct{}
+
+// QuotaGroupForModel maps a model to the Antigravity quota group that shares
+// its weekly and 5-hour windows. Unknown models return "" (account scope).
+func QuotaGroupForModel(model string) string {
+	lower := strings.ToLower(model)
+	switch {
+	case strings.Contains(lower, "claude"), strings.Contains(lower, "gpt"):
+		return "3p"
+	case strings.Contains(lower, "gemini"):
+		return "gemini"
+	default:
+		return ""
+	}
+}
+
+// WithQuotaGroup scopes quota cooldowns of the request to one quota group, so
+// an exhausted Claude window does not block Gemini on the same account.
+func WithQuotaGroup(ctx context.Context, group string) context.Context {
+	if ctx.Value(quotaGroupKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, quotaGroupKey{}, group)
+}
+
+func quotaGroupFrom(ctx context.Context) string {
+	group, _ := ctx.Value(quotaGroupKey{}).(string)
+	return group
+}
 
 // WithFingerprint preserves the original logical request across translation and
 // internal compaction calls. A fingerprint is not an assertion of idempotency.
@@ -203,11 +232,11 @@ func (g Guard) Pause(duration time.Duration) error {
 }
 
 type Ticket struct {
-	guard            Guard
-	account, request string
-	lease            *poollease.Lease
-	poolSlot         *poollease.Lease
-	once             sync.Once
+	guard                   Guard
+	account, group, request string
+	lease                   *poollease.Lease
+	poolSlot                *poollease.Lease
+	once                    sync.Once
 }
 
 func (t *Ticket) Close() {
@@ -266,11 +295,21 @@ func (g Guard) reserve(ctx context.Context, account string) (*poollease.Lease, *
 }
 
 func (g Guard) Begin(ctx context.Context, account, fingerprint, operation string) (*Ticket, error) {
+	return g.BeginGroup(ctx, account, "", fingerprint, operation)
+}
+
+// BeginGroup admits one upstream attempt. Pacing and region refusals stay
+// account-wide; quota failures are recorded per quota group.
+func (g Guard) BeginGroup(ctx context.Context, account, group, fingerprint, operation string) (*Ticket, error) {
 	if account == "" || fingerprint == "" {
 		return nil, errors.New("protection request identity unavailable")
 	}
 	if err := g.directory(); err != nil {
 		return nil, err
+	}
+	groupKey := hash(account)
+	if group != "" {
+		groupKey = hash(account + "\x00quota-group:" + group)
 	}
 	account = hash(account)
 	request := hash(account + ":" + fingerprint + ":" + operation)
@@ -287,7 +326,7 @@ func (g Guard) Begin(ctx context.Context, account, fingerprint, operation string
 		}
 		return nil, err
 	}
-	t := &Ticket{guard: g, account: account, request: request, lease: l, poolSlot: total}
+	t := &Ticket{guard: g, account: account, group: groupKey, request: request, lease: l, poolSlot: total}
 	err = g.change(ctx, func(s *State) error {
 		now := g.now()
 		if s.PauseUntil.After(now) {
@@ -295,6 +334,11 @@ func (g Guard) Begin(ctx context.Context, account, fingerprint, operation string
 		}
 		if until := s.Accounts[account]; until.After(now) {
 			return &Denied{"account cooling down", until.Sub(now)}
+		}
+		if groupKey != account {
+			if until := s.Accounts[groupKey]; until.After(now) {
+				return &Denied{"quota group cooling down", until.Sub(now)}
+			}
 		}
 		a := s.Requests[request]
 		if a.Count >= MaxAttempts {
@@ -358,9 +402,13 @@ func (t *Ticket) Result(status int, headers http.Header, body []byte) error {
 	}
 	return t.guard.change(context.Background(), func(s *State) error {
 		if status >= 400 || status == 0 {
+			key := t.group
+			if region || key == "" {
+				key = t.account
+			}
 			until := t.guard.now().Add(wait)
-			if until.After(s.Accounts[t.account]) {
-				s.Accounts[t.account] = until
+			if until.After(s.Accounts[key]) {
+				s.Accounts[key] = until
 			}
 		}
 		if status == 400 || status == 403 || status == 429 {
@@ -415,12 +463,13 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		operation = "count"
 	}
 	waitCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	group := quotaGroupFrom(r.Context())
 	var ticket *Ticket
 	var err error
 	for {
-		ticket, err = t.Guard.Begin(waitCtx, t.Account, fingerprint, operation)
+		ticket, err = t.Guard.BeginGroup(waitCtx, t.Account, group, fingerprint, operation)
 		var denied *Denied
-		if !errors.As(err, &denied) || denied.Reason != "account cooling down" || denied.Wait > Interval {
+		if !errors.As(err, &denied) || (denied.Reason != "account cooling down" && denied.Reason != "quota group cooling down") || denied.Wait > Interval {
 			break
 		}
 		timer := time.NewTimer(denied.Wait)

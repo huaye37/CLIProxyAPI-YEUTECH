@@ -83,8 +83,8 @@ func TestCodexStructuredModelNotFound_ClassificationAndCooldown(t *testing.T) {
 				t.Fatalf("state.LastError = %#v, want code model_not_found", state.LastError)
 			}
 			remaining := time.Until(state.NextRetryAfter)
-			if remaining < 11*time.Hour || remaining > 13*time.Hour {
-				t.Fatalf("expected ~12h cooldown, got remaining=%v", remaining)
+			if remaining <= 0 || remaining > modelSupportMaxCooldown {
+				t.Fatalf("expected short cooldown capped at %v, got remaining=%v", modelSupportMaxCooldown, remaining)
 			}
 		})
 	}
