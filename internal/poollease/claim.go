@@ -122,3 +122,21 @@ func (c *Claim) Complete() error {
 	}
 	return os.Remove(c.path)
 }
+
+// ClearRefreshClaim removes any stale refresh fence for an auth whose refresh
+// token is non-rotating and safe to retry after transient transport errors.
+func ClearRefreshClaim(authID string) error {
+	defaultOnce.Do(initializeDefault)
+	if defaultPath == "" || authID == "" {
+		return nil
+	}
+	if !MayRefresh() {
+		return ErrNotLeader
+	}
+	path := filepath.Join(filepath.Dir(defaultPath), ".pool-refresh-claims", digest(authID)+".json")
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}

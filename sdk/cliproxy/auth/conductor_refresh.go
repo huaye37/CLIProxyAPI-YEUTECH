@@ -1871,28 +1871,35 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	defer finishPoolRefresh()
 	var poolClaim *poollease.Claim
-	if poollease.Enabled() && !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && authRefreshToken(auth) != "" {
-		if store == nil || auth.Attributes[AttributeSourceBackend] != AuthSourceFile {
-			return nil, &Error{Code: "pool_refresh_store_unsupported", Message: "Credential refresh cannot be safely coordinated", HTTPStatus: http.StatusServiceUnavailable}
-		}
-		var errClaim error
-		poolClaim, errClaim = poollease.BeginRefresh(auth.ID, authAccessToken(auth), authRefreshToken(auth))
-		if errClaim != nil {
-			if errors.Is(errClaim, poollease.ErrRefreshUncertain) {
-				persisted, errList := store.List(ctx)
-				if errList == nil {
-					for _, saved := range persisted {
-						if saved != nil && saved.ID == auth.ID && saved.Provider == auth.Provider &&
-							authAccessToken(saved) == authAccessToken(auth) && authRefreshToken(saved) == authRefreshToken(auth) {
-							if recovered, _ := poollease.RecoverChangedRefresh(auth.ID, authAccessToken(saved), authRefreshToken(saved)); recovered {
-								return auth.Clone(), nil
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	if poollease.Enabled() && provider != "codex" && authRefreshToken(auth) != "" {
+		if providerHasReusableRefreshToken(provider) {
+			// Non-rotating Google OAuth refresh grants are idempotent across transient
+			// transport EOF/timeout errors; clear any stale fence left by older builds.
+			_ = poollease.ClearRefreshClaim(auth.ID)
+		} else {
+			if store == nil || auth.Attributes[AttributeSourceBackend] != AuthSourceFile {
+				return nil, &Error{Code: "pool_refresh_store_unsupported", Message: "Credential refresh cannot be safely coordinated", HTTPStatus: http.StatusServiceUnavailable}
+			}
+			var errClaim error
+			poolClaim, errClaim = poollease.BeginRefresh(auth.ID, authAccessToken(auth), authRefreshToken(auth))
+			if errClaim != nil {
+				if errors.Is(errClaim, poollease.ErrRefreshUncertain) {
+					persisted, errList := store.List(ctx)
+					if errList == nil {
+						for _, saved := range persisted {
+							if saved != nil && saved.ID == auth.ID && saved.Provider == auth.Provider &&
+								authAccessToken(saved) == authAccessToken(auth) && authRefreshToken(saved) == authRefreshToken(auth) {
+								if recovered, _ := poollease.RecoverChangedRefresh(auth.ID, authAccessToken(saved), authRefreshToken(saved)); recovered {
+									return auth.Clone(), nil
+								}
+								break
 							}
-							break
 						}
 					}
 				}
+				return nil, &Error{Code: "refresh_outcome_unknown", Message: "Credential refresh requires recovery before retry", HTTPStatus: http.StatusServiceUnavailable}
 			}
-			return nil, &Error{Code: "refresh_outcome_unknown", Message: "Credential refresh requires recovery before retry", HTTPStatus: http.StatusServiceUnavailable}
 		}
 	}
 	ctx = poollease.WithManagedRefresh(ctx)
@@ -2371,4 +2378,16 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	}
 	wg.Wait()
 	return results
+}
+
+// providerHasReusableRefreshToken reports providers whose OAuth refresh_token
+// does not rotate on refresh (e.g. Google OAuth), so a transient transport EOF
+// must not leave an unrecoverable pool refresh fence behind.
+func providerHasReusableRefreshToken(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "antigravity", "gemini", "gemini-cli":
+		return true
+	default:
+		return false
+	}
 }
