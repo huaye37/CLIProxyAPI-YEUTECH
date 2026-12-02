@@ -7,25 +7,28 @@ import (
 
 func TestClearLocalAntigravityCreditsHintPreservesNewerRefresh(t *testing.T) {
 	const id = "credits-clear-snapshot"
-	t.Cleanup(func() { antigravityCreditsHintByAuth.Delete(id) })
+	t.Cleanup(func() {
+		antigravityCreditsHintByAuth.Delete(id)
+		antigravityCreditsHintCurrentScope.Delete(id)
+	})
+	auth := &Auth{ID: id}
 	stale := AntigravityCreditsHint{Known: true, Available: false, UpdatedAt: time.Now().Add(-time.Hour)}
 	fresh := AntigravityCreditsHint{Known: true, Available: true, CreditAmount: 2516, UpdatedAt: time.Now()}
-	antigravityCreditsHintByAuth.Store(id, stale)
-	observed, _ := antigravityCreditsHintByAuth.Load(id)
+	SetAntigravityCreditsHintForAuth(auth, stale)
+	observed, _ := GetAntigravityCreditsHintForAuth(auth)
 	// Deterministically interleave the refresh between the old read and clear.
-	antigravityCreditsHintByAuth.Store(id, fresh)
-	if ClearLocalAntigravityCreditsHintIfUnchanged(&Auth{ID: id}, observed.(AntigravityCreditsHint)) {
+	SetAntigravityCreditsHintForAuth(auth, fresh)
+	if ClearLocalAntigravityCreditsHintIfUnchanged(auth, observed) {
 		t.Fatal("stale cleanup overwrote a newer credit refresh")
 	}
-	if got, _ := antigravityCreditsHintByAuth.Load(id); got != fresh {
+	if got, _ := GetAntigravityCreditsHintForAuth(auth); got != fresh {
 		t.Fatalf("fresh credit hint changed: %#v", got)
 	}
-	antigravityCreditsHintByAuth.Store(id, stale)
-	if !ClearLocalAntigravityCreditsHintIfUnchanged(&Auth{ID: id}, stale) {
+	SetAntigravityCreditsHintForAuth(auth, stale)
+	if !ClearLocalAntigravityCreditsHintIfUnchanged(auth, stale) {
 		t.Fatal("unchanged stale hint was not invalidated")
 	}
-	got, _ := antigravityCreditsHintByAuth.Load(id)
-	if hint := got.(AntigravityCreditsHint); hint.Known || hint.UpdatedAt.IsZero() {
+	if hint, _ := GetAntigravityCreditsHintForAuth(auth); hint.Known || hint.UpdatedAt.IsZero() {
 		t.Fatalf("invalidated hint = %#v", hint)
 	}
 }
