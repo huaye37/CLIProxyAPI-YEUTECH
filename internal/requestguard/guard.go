@@ -24,6 +24,7 @@ import (
 const Window = 5 * time.Minute
 const Interval = 2 * time.Second
 const MaxAttempts = 2
+const attemptBudgetReason = "identical request attempt budget exhausted"
 const MaxConcurrentPerAccount = 2
 const MaxConcurrentTotal = 3
 
@@ -102,8 +103,19 @@ type Denied struct {
 	Wait   time.Duration
 }
 
-func (e *Denied) Error() string   { return "upstream protection: " + e.Reason }
-func (e *Denied) StatusCode() int { return http.StatusTooManyRequests }
+func (e *Denied) Error() string { return "upstream protection: " + e.Reason }
+
+// A duplicate rejected before dispatch is not an upstream rate-limit response.
+// Retain its Retry-After for this fingerprint only; do not rotate credentials,
+// retry the turn, or publish the deadline as model/account quota.
+func (e *Denied) IsRequestScoped() bool { return e.Reason == attemptBudgetReason }
+func (e *Denied) IsRequestStop() bool   { return e.IsRequestScoped() }
+func (e *Denied) StatusCode() int {
+	if e.IsRequestScoped() {
+		return http.StatusConflict
+	}
+	return http.StatusTooManyRequests
+}
 func (e *Denied) Headers() http.Header {
 	h := http.Header{}
 	h.Set("Retry-After", strconv.Itoa(max(1, int(e.Wait.Seconds()+0.999))))
@@ -342,7 +354,7 @@ func (g Guard) BeginGroup(ctx context.Context, account, group, fingerprint, oper
 		}
 		a := s.Requests[request]
 		if a.Count >= MaxAttempts {
-			return &Denied{"identical request attempt budget exhausted", a.Until.Sub(now)}
+			return &Denied{attemptBudgetReason, a.Until.Sub(now)}
 		}
 		if a.Count == 0 {
 			a.Until = now.Add(Window)

@@ -5,6 +5,7 @@ package handlers
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -83,6 +85,11 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	}
 
 	trimmed := strings.TrimSpace(errText)
+
+	if denied, ok := errors.AsType[*requestguard.Denied](err); ok && denied.IsRequestScoped() && status == http.StatusConflict {
+		// Stable public contract: no URL, credential, or misleading upstream quota hint.
+		return []byte(`{"error":{"message":"Gateway stopped duplicate retries for this request. This is not a model quota cooldown.","type":"invalid_request_error","code":"request_attempt_budget_exhausted","retryable":false}}`)
+	}
 
 	if coreauth.IsTerminalAuthError(err) {
 		message := errText
