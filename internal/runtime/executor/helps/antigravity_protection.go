@@ -33,6 +33,19 @@ func ProtectAntigravityHTTPClient(client *http.Client, cfg *config.Config, auth 
 	if client == nil || cfg == nil || !cfg.Antigravity.RequestProtection {
 		return client
 	}
+	account := AntigravityProtectionAccount(auth)
+	copyClient := *client
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	copyClient.Transport = &requestguard.Transport{Base: base, Guard: antigravityGuard(cfg), Account: account}
+	// Redirects are not an extra attempt to a different provider endpoint.
+	copyClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	return &copyClient
+}
+
+func AntigravityProtectionAccount(auth *cliproxyauth.Auth) string {
 	account := ""
 	if auth != nil {
 		// A duplicate credential file for the same account must use the same lease.
@@ -43,15 +56,14 @@ func ProtectAntigravityHTTPClient(client *http.Client, cfg *config.Config, auth 
 			account = auth.ID
 		}
 	}
-	copyClient := *client
-	base := client.Transport
-	if base == nil {
-		base = http.DefaultTransport
+	return account
+}
+
+func PrepareAntigravityUnfreeze(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (func() error, error) {
+	if cfg == nil || !cfg.Antigravity.RequestProtection || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
+		return func() error { return nil }, nil
 	}
-	copyClient.Transport = &requestguard.Transport{Base: base, Guard: antigravityGuard(cfg), Account: account}
-	// Redirects are not an extra attempt to a different provider endpoint.
-	copyClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
-	return &copyClient
+	return antigravityGuard(cfg).PrepareAccountReset(ctx, AntigravityProtectionAccount(auth))
 }
 
 func PauseAntigravityProtection(cfg *config.Config) error {

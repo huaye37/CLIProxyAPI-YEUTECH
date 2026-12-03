@@ -1,12 +1,15 @@
 package management
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestguard"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 )
 
 // Quota exceeded toggles
@@ -51,6 +54,19 @@ func (h *Handler) ResetQuota(c *gin.Context) {
 		return
 	}
 
+	finish, errGuard := helps.PrepareAntigravityUnfreeze(c.Request.Context(), h.configSnapshot(), auth)
+	guardError := func(err error) {
+		status := http.StatusInternalServerError
+		var denied *requestguard.Denied
+		if errors.As(err, &denied) {
+			status = http.StatusConflict
+		}
+		c.JSON(status, gin.H{"error": "protection reset not completed: " + err.Error()})
+	}
+	if errGuard != nil {
+		guardError(errGuard)
+		return
+	}
 	updated, models, errReset := h.authManager.ResetQuota(c.Request.Context(), auth.ID)
 	if errReset != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to reset quota: %v", errReset)})
@@ -58,6 +74,10 @@ func (h *Handler) ResetQuota(c *gin.Context) {
 	}
 	if updated == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
+		return
+	}
+	if errGuard = finish(); errGuard != nil {
+		guardError(errGuard)
 		return
 	}
 	updated.EnsureIndex()

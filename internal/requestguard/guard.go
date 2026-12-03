@@ -232,6 +232,51 @@ func (g Guard) change(ctx context.Context, fn func(*State) error) error {
 	return os.Rename(name, p)
 }
 
+// PrepareAccountReset snapshots the selected local deadline. A new refusal
+// arriving while the routing reset runs must win over the operator's reset.
+func (g Guard) PrepareAccountReset(ctx context.Context, account string) (func() error, error) {
+	if account == "" {
+		return nil, errors.New("protection account missing")
+	}
+	key := hash(account)
+	var before time.Time
+	check := func(s *State) error {
+		now := g.now()
+		if s.PauseUntil.After(now) {
+			return &Denied{"provider paused after a confirmed service restriction", s.PauseUntil.Sub(now)}
+		}
+		for _, group := range []string{"gemini", "3p"} {
+			if until := s.Accounts[hash(account+"\x00quota-group:"+group)]; until.After(now.Add(Interval)) {
+				return &Denied{"quota group cooling down", until.Sub(now)}
+			}
+		}
+		return nil
+	}
+	err := g.change(ctx, func(s *State) error {
+		before = s.Accounts[key]
+		return check(s)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		return g.change(ctx, func(s *State) error {
+			if err := check(s); err != nil {
+				return err
+			}
+			until := s.Accounts[key]
+			if !until.After(g.now().Add(Interval)) {
+				return nil // expired or normal inter-request pacing
+			}
+			if !until.Equal(before) {
+				return &Denied{"account cooldown changed during reset", until.Sub(g.now())}
+			}
+			delete(s.Accounts, key)
+			return nil
+		})
+	}, nil
+}
+
 // Pause is monotonic, survives restarts, and affects only this provider's guard.
 func (g Guard) Pause(duration time.Duration) error {
 	return g.change(context.Background(), func(s *State) error {
