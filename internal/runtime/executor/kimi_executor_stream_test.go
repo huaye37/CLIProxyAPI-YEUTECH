@@ -792,7 +792,7 @@ func TestKimiExecutorExecuteResponsesStream_TruncatedEOFReturnsErrorAndPublishes
 			sse:            deltaSSE,
 			wantErr:        true,
 			expectUsage:    true,
-			wantOutputSub:  `"delta":"kept"`,
+			wantOutputSub:  `"content":"kept"`, // Chat Completions delta.content, not a Responses delta.
 		},
 		{
 			name:           "completed_without_trailing_blank_line_succeeds",
