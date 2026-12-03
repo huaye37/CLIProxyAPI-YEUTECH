@@ -864,6 +864,12 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 		var frameData [][]byte
 
 		emitTranslatedLine := func(line []byte) bool {
+			// Expanded tool events are already complete SSE frames. Preserve
+			// their chunk boundaries for streaming clients, but do not merge
+			// their JSON into the following frame's terminal-state check.
+			if bytes.HasSuffix(line, []byte("\n\n")) {
+				defer func() { frameData, frameEvent = nil, "" }()
+			}
 			trimmedLine := bytes.TrimSpace(line)
 			isBlankLine := len(trimmedLine) == 0
 			isTerminalFrame := false
@@ -950,20 +956,6 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 		var upstreamEvent string
 		var upstreamFrameData [][]byte
-		// The tool bridge may expand one input line into several complete SSE
-		// frames. Feed their blank delimiters to the terminal-state parser too.
-		emitBridgeOutput := func(part []byte) bool {
-			for {
-				line, rest, found := bytes.Cut(part, []byte{'\n'})
-				if !emitTranslatedLine(line) {
-					return false
-				}
-				if !found || len(rest) == 0 {
-					return true
-				}
-				part = rest
-			}
-		}
 		observeUpstreamFrameUsage := func() {
 			if len(upstreamFrameData) == 0 {
 				return
@@ -1005,7 +997,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 				reporter.PublishFailure(ctx, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			}
 			for _, converted := range lines {
-				if !emitBridgeOutput(converted) {
+				if !emitTranslatedLine(converted) {
 					return
 				}
 			}
@@ -1019,7 +1011,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 			reporter.PublishFailure(ctx, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		}
 		for _, event := range finishEvents {
-			if !emitBridgeOutput(event) {
+			if !emitTranslatedLine(event) {
 				return
 			}
 		}
