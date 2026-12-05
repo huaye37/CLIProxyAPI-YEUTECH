@@ -146,6 +146,7 @@ func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.Mod
 		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
 		SupportedWorkloads:         cloneStringSlice(model.SupportedWorkloads),
 		Thinking:                   pluginThinkingSupportToRegistryThinkingSupport(model.Thinking),
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 	}
 }
@@ -188,6 +189,7 @@ func registryModelInfoToPluginModelInfo(model *registry.ModelInfo) pluginapi.Mod
 		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
 		SupportedWorkloads:         cloneStringSlice(model.SupportedWorkloads),
 		Thinking:                   registryThinkingSupportToPluginThinkingSupport(model.Thinking),
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 	}
 }

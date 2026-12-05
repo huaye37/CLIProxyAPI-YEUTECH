@@ -362,6 +362,7 @@ func registryModelToPluginModel(model *internalregistry.ModelInfo) ModelInfo {
 		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
 		SupportedWorkloads:         cloneStringSlice(model.SupportedWorkloads),
 		Thinking:                   thinkingSupportToPlugin(model.Thinking),
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 	}
 }
