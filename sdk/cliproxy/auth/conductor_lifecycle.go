@@ -425,7 +425,7 @@ func (m *Manager) Modify(ctx context.Context, id string, expectedEpoch uint64, e
 	if expectedEpoch != 0 && expectedEpoch < currentEpoch {
 		return nil, false, fmt.Errorf("update auth %s: stale registration epoch %d < %d", id, expectedEpoch, currentEpoch)
 	}
-	wasTOS := current.Disabled && current.StatusMessage == "tos_violation"
+	wasTOS := (current.Disabled || current.Status == StatusDisabled) && hasAntigravityTOSViolation(current)
 	if errEdit := edit(current); errEdit != nil {
 		return nil, false, errEdit
 	}
