@@ -1160,6 +1160,11 @@ func (p *ConvertCliToOpenAIParams) drainQueuedContentMessages(rootResult ojson.R
 	return outChunks
 }
 
+// FlushTruncatedMessages releases received deltas without emitting a successful finish.
+func (p *ConvertCliToOpenAIParams) FlushTruncatedMessages() [][]byte {
+	return p.flushPendingMessages(ojson.Result{}, p.Model)
+}
+
 func (p *ConvertCliToOpenAIParams) flushPendingMessages(rootResult ojson.Result, modelName string) [][]byte {
 	var outChunks [][]byte
 	p.activeContentMessage = nil

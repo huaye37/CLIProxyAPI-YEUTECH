@@ -1079,6 +1079,15 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 		if ctx.Err() != nil || terminalDelivered {
 			return
 		}
+		if buffered, ok := param.(interface{ FlushTruncatedMessages() [][]byte }); ok {
+			for _, payload := range buffered.FlushTruncatedMessages() {
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Payload: payload}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
 		truncErr := statusErr{
 			code:            http.StatusBadGateway,
 			msg:             "upstream stream closed before terminal event",

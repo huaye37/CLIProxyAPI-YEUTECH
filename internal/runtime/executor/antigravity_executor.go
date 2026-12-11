@@ -902,7 +902,8 @@ func repairAntigravityGeminiFunctionResponseIDs(rawJSON []byte) []byte {
 	}
 	type responseRef struct {
 		index int
-		part  ojson.Result
+		key   string
+		value ojson.Result
 	}
 
 	edits := make([]antigravityContentEdit, 0)
@@ -919,14 +920,16 @@ func repairAntigravityGeminiFunctionResponseIDs(rawJSON []byte) []byte {
 		responses := make([]responseRef, 0)
 		hasOtherPart := false
 		parts.ForEach(func(partIdx, part ojson.Result) bool {
+			call, hasCall := antigravityPartFunctionCall(part)
+			response, key, hasResponse := antigravityPartFunctionResponse(part)
 			switch {
-			case part.Get("functionCall").Exists():
+			case hasCall:
 				calls = append(calls, functionRef{
-					id:   strings.TrimSpace(part.Get("functionCall.id").String()),
-					name: strings.TrimSpace(part.Get("functionCall.name").String()),
+					id:   strings.TrimSpace(call.Get("id").String()),
+					name: strings.TrimSpace(call.Get("name").String()),
 				})
-			case part.Get("functionResponse").Exists():
-				responses = append(responses, responseRef{index: int(partIdx.Int()), part: part})
+			case hasResponse:
+				responses = append(responses, responseRef{index: int(partIdx.Int()), key: key, value: response})
 			default:
 				hasOtherPart = true
 			}
@@ -952,7 +955,7 @@ func repairAntigravityGeminiFunctionResponseIDs(rawJSON []byte) []byte {
 		// missing IDs. Otherwise a following response with the same tool name
 		// could be paired to a call that an earlier, valid response already used.
 		for _, responsePart := range responses {
-			responseID := strings.TrimSpace(responsePart.part.Get("functionResponse.id").String())
+			responseID := strings.TrimSpace(responsePart.value.Get("id").String())
 			if responseID == "" {
 				continue
 			}
@@ -966,7 +969,7 @@ func repairAntigravityGeminiFunctionResponseIDs(rawJSON []byte) []byte {
 		contentDoc := ojson.NewDocString(content.Raw)
 		changed := false
 		for responseIndex, responsePart := range responses {
-			response := responsePart.part.Get("functionResponse")
+			response := responsePart.value
 			staleID := strings.TrimSpace(response.Get("id").String())
 			responseName := strings.TrimSpace(response.Get("name").String())
 			match := -1
@@ -1052,7 +1055,7 @@ func repairAntigravityGeminiFunctionResponseIDs(rawJSON []byte) []byte {
 			if match == -1 {
 				continue
 			}
-			errSet := contentDoc.Set(fmt.Sprintf("parts.%d.functionResponse.id", responsePart.index), pending[match].id)
+			errSet := contentDoc.Set(fmt.Sprintf("parts.%d.%s.id", responsePart.index, responsePart.key), pending[match].id)
 			if errSet != nil {
 				return true
 			}
@@ -1061,7 +1064,7 @@ func repairAntigravityGeminiFunctionResponseIDs(rawJSON []byte) []byte {
 			// adjacent call is unambiguous, repair both members of that pair;
 			// existing ID-bearing name mismatches remain untouched for validation.
 			if responseName != pending[match].name && pending[match].name != "" {
-				errSet = contentDoc.Set(fmt.Sprintf("parts.%d.functionResponse.name", responsePart.index), pending[match].name)
+				errSet = contentDoc.Set(fmt.Sprintf("parts.%d.%s.name", responsePart.index, responsePart.key), pending[match].name)
 				if errSet != nil {
 					return true
 				}
