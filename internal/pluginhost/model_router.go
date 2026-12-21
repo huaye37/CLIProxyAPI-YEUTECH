@@ -1,7 +1,6 @@
 package pluginhost
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -95,7 +94,7 @@ func (h *Host) RouteModelExcept(ctx context.Context, req pluginapi.ModelRouteReq
 		if router == nil || h.isPluginFused(record.id) || record.id == skipPluginID || isVisitedRouterPlugin(ctx, record.id) {
 			continue
 		}
-		nextReq := cloneModelRouteRequest(req)
+		nextReq := cloneModelRouteRequestFor(req, router)
 		nextReq.Plugin = clonePluginMetadata(record.meta)
 		nextReq.PluginID = record.id
 		resp, ok := h.callModelRouter(ctx, record.id, router, nextReq)
@@ -174,9 +173,12 @@ func normalizeModelRouteResponse(routerPluginID string, resp pluginapi.ModelRout
 }
 
 func cloneModelRouteRequest(req pluginapi.ModelRouteRequest) pluginapi.ModelRouteRequest {
+	return cloneModelRouteRequestFor(req, nil)
+}
+func cloneModelRouteRequestFor(req pluginapi.ModelRouteRequest, c any) pluginapi.ModelRouteRequest {
 	req.Headers = cloneHeader(req.Headers)
 	req.Query = cloneValues(req.Query)
-	req.Body = bytes.Clone(req.Body)
+	req.Body = adapterBody(req.Body, c)
 	req.Metadata = cloneInterceptorMetadata(req.Metadata)
 	req.AvailableProviders = cloneStringSlice(req.AvailableProviders)
 	return req
