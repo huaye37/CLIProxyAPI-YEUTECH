@@ -291,9 +291,10 @@ func (s *FileTokenStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error)
 			return walkErr
 		}
 		if d.IsDir() {
-			// The request guard shares the auth volume across replicas. Its
-			// state is not a credential and must never reach an auth parser.
-			if path == filepath.Join(dir, ".yeutech-antigravity-protection") {
+			// Coordination records are not credentials. Preserve refresh fences
+			// across restarts without passing them to any credential parser.
+			if path == filepath.Join(dir, ".yeutech-antigravity-protection") ||
+				path == filepath.Join(dir, ".pool-refresh-claims") {
 				return filepath.SkipDir
 			}
 			return nil

@@ -233,13 +233,14 @@ func TestFileTokenStoreSaveRejectsInvalidWeight(t *testing.T) {
 
 func TestFileTokenStoreListSkipsProtectionStateButKeepsNestedCredentials(t *testing.T) {
 	base := t.TempDir()
-	for _, dir := range []string{".yeutech-antigravity-protection", "accounts"} {
+	for _, dir := range []string{".yeutech-antigravity-protection", ".pool-refresh-claims", "accounts"} {
 		if err := os.Mkdir(filepath.Join(base, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for path, body := range map[string]string{
 		".yeutech-antigravity-protection/state.json": `{"version":1}`,
+		".pool-refresh-claims/example.json":          `{"access_digest":"synthetic","refresh_digest":"synthetic"}`,
 		"accounts/example.json":                      `{"type":"codex"}`,
 	} {
 		if err := os.WriteFile(filepath.Join(base, path), []byte(body), 0o600); err != nil {
