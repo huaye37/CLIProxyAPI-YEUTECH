@@ -12,7 +12,7 @@ func EnrichCapabilityInfo(runtimeInfo *ModelInfo) *ModelInfo {
 	if strings.EqualFold(runtimeInfo.OwnedBy, "deepseek") {
 		staticInfo = LookupStaticModelInfoByChannel(runtimeInfo.ID, "deepseek")
 	}
-	merged := cloneModelInfo(runtimeInfo)
+	merged := CloneModelInfo(runtimeInfo)
 	if staticInfo != nil {
 		if merged.OwnedBy == "" {
 			merged.OwnedBy = staticInfo.OwnedBy
